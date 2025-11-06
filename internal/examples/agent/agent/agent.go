@@ -24,6 +24,7 @@ import (
 	"github.com/open-telemetry/opamp-go/client"
 	"github.com/open-telemetry/opamp-go/client/types"
 	"github.com/open-telemetry/opamp-go/internal"
+	"github.com/open-telemetry/opamp-go/internal/examples/sharedinternal/payloadverification"
 	"github.com/open-telemetry/opamp-go/protobufs"
 )
 
@@ -73,6 +74,12 @@ type Agent struct {
 
 	certRequested       bool
 	clientPrivateKeyPEM []byte
+
+	// Payload verification fields
+	payloadVerifier     *payloadverification.Verifier
+	trustEstablished    bool
+	verificationEnabled bool
+	messageCount        int
 }
 
 type proxySettings struct {
@@ -87,17 +94,29 @@ func (p *proxySettings) Clone() *proxySettings {
 	}
 }
 
-func NewAgent(logger types.Logger, agentType string, agentVersion string, initialInsecureConnection bool) *Agent {
+func NewAgent(logger types.Logger, agentType string, agentVersion string, initialInsecureConnection bool, enablePayloadVerification bool, verificationCAPath string) *Agent {
 	agent := &Agent{
-		effectiveConfig: localConfig,
-		logger:          logger,
-		agentType:       agentType,
-		agentVersion:    agentVersion,
+		effectiveConfig:     localConfig,
+		logger:              logger,
+		agentType:           agentType,
+		agentVersion:        agentVersion,
+		verificationEnabled: enablePayloadVerification,
 	}
 
 	agent.createAgentIdentity()
 	agent.logger.Debugf(context.Background(), "Agent starting, id=%v, type=%s, version=%s.",
 		agent.instanceId, agentType, agentVersion)
+
+	// Initialize payload verification if enabled
+	if enablePayloadVerification {
+		verifier, err := payloadverification.NewVerifier(verificationCAPath)
+		if err != nil {
+			agent.logger.Errorf(context.Background(), "Cannot create payload verifier: %v", err)
+			return nil
+		}
+		agent.payloadVerifier = verifier
+		agent.logger.Debugf(context.Background(), "Payload verification enabled with CA: %s", verificationCAPath)
+	}
 
 	agent.loadLocalConfig()
 
@@ -195,6 +214,17 @@ func (agent *Agent) connect(ops ...settingsOp) error {
 	err = agent.opampClient.SetCapabilities(&supportedCapabilities)
 	if err != nil {
 		return err
+	}
+
+	// Set custom capability for payload verification if enabled
+	if agent.verificationEnabled {
+		err = agent.opampClient.SetCustomCapabilities(&protobufs.CustomCapabilities{
+			Capabilities: []string{payloadverification.CapabilityPayloadVerification},
+		})
+		if err != nil {
+			return err
+		}
+		agent.logger.Debugf(context.Background(), "Custom capability declared: %s", payloadverification.CapabilityPayloadVerification)
 	}
 
 	// This sets the request to create a client certificate before the OpAMP client
@@ -494,6 +524,28 @@ func (agent *Agent) requestClientCertificate() {
 }
 
 func (agent *Agent) onMessage(ctx context.Context, msg *types.MessageData) {
+	// If verification is enabled, check trust state
+	if agent.verificationEnabled {
+		if !agent.trustEstablished {
+			// Only trust chain responses are allowed before trust
+			if msg.CustomMessage == nil ||
+				msg.CustomMessage.Type != payloadverification.MessageTypeTrustChainResponse {
+				agent.logger.Errorf(ctx, "Received message before trust established - disconnecting")
+				agent.opampClient.Stop(ctx)
+				return
+			}
+			// Process the trust chain response to establish trust
+			agent.handleTrustChainResponse(ctx, msg.CustomMessage.Data)
+			return // Don't process further, this was just the trust handshake
+		} else {
+			// Trust established, verify signature
+			serverMsg := agent.reconstructServerToAgentMessage(msg)
+			if !agent.verifyDetachedSignature(ctx, serverMsg) {
+				return
+			}
+		}
+	}
+
 	configChanged := false
 	if msg.RemoteConfig != nil {
 		var err error
@@ -538,6 +590,67 @@ func (agent *Agent) onMessage(ctx context.Context, msg *types.MessageData) {
 	// necessary to check for AcceptsConnectionSettingsRequest (if the Agent is
 	// not certain that the Server has this capability).
 	agent.requestClientCertificate()
+}
+
+// reconstructServerToAgentMessage reconstructs a ServerToAgent message from MessageData
+// This is needed for signature verification of detached signatures
+//
+// IMPORTANT LIMITATION: MessageData only exposes a subset of ServerToAgent fields.
+// Some fields like Flags, Capabilities, ErrorResponse, and Command are not available,
+// which means this reconstruction may not perfectly match the server's signed message.
+// This is a known limitation of using CustomMessage/CustomCapabilities for payload
+// verification instead of native protocol support.
+//
+// TODO: For production use, the OpAMP protocol should natively support message signing
+// so the complete ServerToAgent message is available for verification.
+func (agent *Agent) reconstructServerToAgentMessage(msg *types.MessageData) *protobufs.ServerToAgent {
+	instanceUid := types.InstanceUid(agent.instanceId)
+	serverMsg := &protobufs.ServerToAgent{
+		InstanceUid: instanceUid[:],
+	}
+
+	// Include all fields that are exposed in MessageData
+	if msg.RemoteConfig != nil {
+		serverMsg.RemoteConfig = msg.RemoteConfig
+	}
+
+	if msg.OwnMetricsConnSettings != nil || msg.OwnTracesConnSettings != nil ||
+		msg.OwnLogsConnSettings != nil || len(msg.OtherConnSettings) > 0 {
+		serverMsg.ConnectionSettings = &protobufs.ConnectionSettingsOffers{
+			Hash:             msg.OfferedConnectionsSettingsHash,
+			OwnMetrics:       msg.OwnMetricsConnSettings,
+			OwnTraces:        msg.OwnTracesConnSettings,
+			OwnLogs:          msg.OwnLogsConnSettings,
+			OtherConnections: msg.OtherConnSettings,
+		}
+	}
+
+	if msg.PackagesAvailable != nil {
+		serverMsg.PackagesAvailable = msg.PackagesAvailable
+	}
+
+	if msg.AgentIdentification != nil {
+		serverMsg.AgentIdentification = msg.AgentIdentification
+	}
+
+	if msg.CustomCapabilities != nil {
+		serverMsg.CustomCapabilities = msg.CustomCapabilities
+	}
+
+	if msg.CustomMessage != nil {
+		serverMsg.CustomMessage = msg.CustomMessage
+	}
+
+	// NOTE: The following fields are NOT available in MessageData and cannot be reconstructed:
+	// - Flags (uint64)
+	// - Capabilities (uint64)
+	// - ErrorResponse (*ServerErrorResponse)
+	// - Command (*ServerToAgentCommand)
+	//
+	// If the server sets any of these fields, signature verification will fail.
+	// This is a fundamental limitation of the current proof-of-concept approach.
+
+	return serverMsg
 }
 
 func (agent *Agent) tryChangeOpAMP(ctx context.Context, cert *tls.Certificate, tlsConfig *tls.Config, proxy *proxySettings) {

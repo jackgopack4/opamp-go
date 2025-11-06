@@ -37,7 +37,8 @@ func changeCurrentDir(t *testing.T) string {
 func startOpampServer(t *testing.T) {
 	t.Helper()
 
-	opampSrv := opampsrv.NewServer(&data.AllAgents)
+	// Create server with payload verification disabled for tests
+	opampSrv := opampsrv.NewServer(&data.AllAgents, false, "", "")
 	opampSrv.Start()
 
 	t.Cleanup(func() {

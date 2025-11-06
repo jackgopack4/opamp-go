@@ -1,0 +1,44 @@
+// Copyright The OpenTelemetry Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package opamp.payloadverification;
+
+option go_package = "github.com/open-telemetry/opamp-go/internal/examples/sharedinternal/payloadverification/proto";
+
+// TrustChainResponse contains the server's signing certificate chain.
+// Sent automatically when agent declares payload-verification capability.
+message TrustChainResponse {
+  // Certificate chain in DER format (leaf to intermediate, excluding root).
+  // The agent must already possess and trust the root certificate.
+  // The first certificate in the chain is the leaf certificate used for signing.
+  repeated bytes certificate_chain = 1;
+
+  // Optional error message if server cannot provide chain.
+  string error_message = 2;
+}
+
+// DetachedSignature contains a cryptographic signature of the ServerToAgent message.
+// This signature is calculated on the serialized ServerToAgent message with the 
+// custom_message field cleared (to exclude the signature itself).
+// The signature is then added as a CustomMessage to the ServerToAgent before sending.
+message DetachedSignature {
+  // Detached signature of the ServerToAgent message (excluding custom_message field).
+  bytes signature = 1;
+
+  // Signature algorithm used (e.g., "SHA256withRSA", "SHA256withECDSA").
+  string algorithm = 2;
+}
+

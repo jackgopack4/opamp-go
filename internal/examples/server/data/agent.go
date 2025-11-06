@@ -259,7 +259,20 @@ func (agent *Agent) processStatusUpdate(
 	if statusIsCompressed && lostPreviousUpdate {
 		// The status message is not fully set in the message that we received, but we lost the previous
 		// status update. Request full status update from the agent.
-		response.Flags |= uint64(protobufs.ServerToAgentFlags_ServerToAgentFlags_ReportFullState)
+		
+		// NOTE: Flags field is commented out due to payload verification limitations.
+		// When using payload verification via CustomMessage/CustomCapabilities, the OpAMP
+		// client's MessageData struct doesn't expose the Flags field, making it impossible
+		// for the agent to reconstruct the complete ServerToAgent message for signature
+		// verification. This is a known limitation of the proof-of-concept approach.
+		//
+		// For production use, native protocol support for message signing is needed so
+		// that all fields can be properly verified.
+		//
+		// TODO: Enable this when native payload verification is implemented in OpAMP protocol
+		// response.Flags |= uint64(protobufs.ServerToAgentFlags_ServerToAgentFlags_ReportFullState)
+		
+		logger.Printf("Warning: Cannot request full state report due to payload verification limitations")
 	}
 
 	configChanged := false
@@ -429,6 +442,18 @@ func (agent *Agent) calcConnectionSettings(response *protobufs.ServerToAgent) {
 }
 
 func (agent *Agent) SendToAgent(msg *protobufs.ServerToAgent) {
+	// TODO: When payload verification is enabled, messages sent via SendToAgent
+	// bypass the signature logic in onMessage handler and are sent UNSIGNED.
+	// This affects:
+	// - Remote config updates pushed from Web UI
+	// - Connection settings offers
+	//
+	// For production use, this function should:
+	// 1. Check if the connection requires payload verification
+	// 2. Sign the message before sending if verification is enabled
+	// 3. Maintain the signing state per connection
+	//
+	// This is a known limitation of the current proof-of-concept implementation.
 	agent.conn.Send(context.Background(), msg)
 }
 
