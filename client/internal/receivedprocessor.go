@@ -192,6 +192,9 @@ func (r *receivedProcessor) ProcessReceivedMessage(ctx context.Context, msg *pro
 		}
 	}
 
+	// Store the original message for payload verification purposes
+	msgData.OriginalMessage = msg
+
 	r.callbacks.OnMessage(ctx, msgData)
 
 	r.rcvOpampConnectionSettings(ctx, msg.ConnectionSettings)

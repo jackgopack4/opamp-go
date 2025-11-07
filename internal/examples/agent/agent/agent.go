@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -20,10 +21,12 @@ import (
 	"github.com/knadh/koanf"
 	"github.com/knadh/koanf/parsers/yaml"
 	"github.com/knadh/koanf/providers/rawbytes"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/open-telemetry/opamp-go/client"
 	"github.com/open-telemetry/opamp-go/client/types"
 	"github.com/open-telemetry/opamp-go/internal/examples/certs"
+	"github.com/open-telemetry/opamp-go/internal/examples/payloadverification"
 	"github.com/open-telemetry/opamp-go/protobufs"
 )
 
@@ -73,6 +76,11 @@ type Agent struct {
 
 	certRequested       bool
 	clientPrivateKeyPEM []byte
+
+	// Payload verification fields
+	enablePayloadVerification bool
+	verifier                  *payloadverification.Verifier
+	trustEstablished          bool
 }
 
 type proxySettings struct {
@@ -87,12 +95,13 @@ func (p *proxySettings) Clone() *proxySettings {
 	}
 }
 
-func NewAgent(logger types.Logger, agentType string, agentVersion string, initialInsecureConnection bool) *Agent {
+func NewAgent(logger types.Logger, agentType string, agentVersion string, initialInsecureConnection bool, enablePayloadVerification bool) *Agent {
 	agent := &Agent{
-		effectiveConfig: localConfig,
-		logger:          logger,
-		agentType:       agentType,
-		agentVersion:    agentVersion,
+		effectiveConfig:           localConfig,
+		logger:                    logger,
+		agentType:                 agentType,
+		agentVersion:              agentVersion,
+		enablePayloadVerification: enablePayloadVerification,
 	}
 
 	agent.createAgentIdentity()
@@ -100,6 +109,25 @@ func NewAgent(logger types.Logger, agentType string, agentVersion string, initia
 		agent.instanceId, agentType, agentVersion)
 
 	agent.loadLocalConfig()
+
+	// Initialize payload verification if enabled
+	if enablePayloadVerification {
+		// Get the path to the signing root CA
+		curDir, err := os.Getwd()
+		if err != nil {
+			agent.logger.Errorf(context.Background(), "Cannot get current directory: %v", err)
+			return nil
+		}
+		rootCAPath := filepath.Join(curDir, "internal", "examples", "payloadverification", "certs-signing", "signing-ca.cert.pem")
+
+		verifier, err := payloadverification.NewVerifier(rootCAPath)
+		if err != nil {
+			agent.logger.Errorf(context.Background(), "Cannot create payload verifier: %v", err)
+			return nil
+		}
+		agent.verifier = verifier
+		agent.logger.Debugf(context.Background(), "Payload verification enabled")
+	}
 
 	if initialInsecureConnection {
 		agent.tlsConfig = &tls.Config{
@@ -195,6 +223,17 @@ func (agent *Agent) connect(ops ...settingsOp) error {
 	err = agent.opampClient.SetCapabilities(&supportedCapabilities)
 	if err != nil {
 		return err
+	}
+
+	// Declare custom capability for payload verification if enabled
+	if agent.enablePayloadVerification {
+		customCapabilities := &protobufs.CustomCapabilities{
+			Capabilities: []string{payloadverification.CapabilityPayloadVerification},
+		}
+		err = agent.opampClient.SetCustomCapabilities(customCapabilities)
+		if err != nil {
+			return err
+		}
 	}
 
 	// This sets the request to create a client certificate before the OpAMP client
@@ -494,6 +533,32 @@ func (agent *Agent) requestClientCertificate() {
 }
 
 func (agent *Agent) onMessage(ctx context.Context, msg *types.MessageData) {
+	// Handle payload verification if enabled
+	if agent.enablePayloadVerification {
+		// Check for custom message
+		if msg.CustomMessage != nil && msg.CustomMessage.Capability == payloadverification.CapabilityPayloadVerification {
+			// Handle trust chain response
+			if msg.CustomMessage.Type == payloadverification.MessageTypeTrustChainResponse {
+				agent.handleTrustChainResponse(ctx, msg.CustomMessage)
+				return
+			}
+
+			// Handle detached signature
+			if msg.CustomMessage.Type == payloadverification.MessageTypeDetachedSignature {
+				if err := agent.verifyMessageSignature(ctx, msg); err != nil {
+					agent.logger.Errorf(ctx, "Signature verification failed: %v. Disconnecting.", err)
+					agent.disconnect(ctx)
+					return
+				}
+			}
+		} else if agent.trustEstablished {
+			// After trust is established, all messages must have signatures
+			agent.logger.Errorf(ctx, "Expected signed message but none received. Disconnecting.")
+			agent.disconnect(ctx)
+			return
+		}
+	}
+
 	configChanged := false
 	if msg.RemoteConfig != nil {
 		var err error
@@ -720,5 +785,62 @@ func (agent *Agent) onConnectionSettings(ctx context.Context, settings *protobuf
 	if settings.OwnMetrics != nil {
 		return agent.initMeter(settings.OwnMetrics)
 	}
+	return nil
+}
+
+// handleTrustChainResponse processes the trust chain response from the server
+func (agent *Agent) handleTrustChainResponse(ctx context.Context, customMsg *protobufs.CustomMessage) {
+	trustChain, err := payloadverification.ParseTrustChainResponse(customMsg)
+	if err != nil {
+		agent.logger.Errorf(ctx, "Failed to parse trust chain response: %v", err)
+		return
+	}
+
+	if trustChain.ErrorMessage != "" {
+		agent.logger.Errorf(ctx, "Server returned trust chain error: %s", trustChain.ErrorMessage)
+		return
+	}
+
+	// Verify the certificate chain
+	err = agent.verifier.VerifyTrustChain(trustChain.CertificateChain)
+	if err != nil {
+		agent.logger.Errorf(ctx, "Failed to verify trust chain: %v. Disconnecting.", err)
+		agent.disconnect(ctx)
+		return
+	}
+
+	agent.trustEstablished = true
+	agent.logger.Debugf(ctx, "Trust chain verified successfully")
+}
+
+// verifyMessageSignature verifies the signature on a received message
+func (agent *Agent) verifyMessageSignature(ctx context.Context, msg *types.MessageData) error {
+	if !agent.trustEstablished {
+		return fmt.Errorf("trust chain not established")
+	}
+
+	// Parse the detached signature
+	sig, err := payloadverification.ParseDetachedSignature(msg.CustomMessage)
+	if err != nil {
+		return fmt.Errorf("failed to parse detached signature: %w", err)
+	}
+
+	// Create a copy of the message without the custom_message field for verification
+	msgCopy := proto.Clone(msg.OriginalMessage).(*protobufs.ServerToAgent)
+	msgCopy.CustomMessage = nil
+
+	// Marshal the message for verification
+	msgBytes, err := proto.Marshal(msgCopy)
+	if err != nil {
+		return fmt.Errorf("failed to marshal message for verification: %w", err)
+	}
+
+	// Verify the signature
+	err = agent.verifier.VerifySignature(msgBytes, sig.Signature)
+	if err != nil {
+		return fmt.Errorf("signature verification failed: %w", err)
+	}
+
+	agent.logger.Debugf(ctx, "Message signature verified successfully")
 	return nil
 }

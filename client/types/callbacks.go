@@ -47,6 +47,10 @@ type MessageData struct {
 
 	// CustomMessage contains a custom message sent by the server.
 	CustomMessage *protobufs.CustomMessage
+
+	// OriginalMessage contains the raw ServerToAgent message as received.
+	// This is used for payload verification purposes where the exact bytes need to be verified.
+	OriginalMessage *protobufs.ServerToAgent
 }
 
 // Callbacks contains functions that are executed when the client encounters

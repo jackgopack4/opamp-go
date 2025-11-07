@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"log"
 	"os"
 	"os/signal"
@@ -13,6 +14,10 @@ import (
 var logger = log.New(log.Default().Writer(), "[MAIN] ", log.Default().Flags()|log.Lmsgprefix|log.Lmicroseconds)
 
 func main() {
+	var enablePayloadVerification bool
+	flag.BoolVar(&enablePayloadVerification, "enable-payload-verification", false, "Enable cryptographic payload verification for all agent messages")
+	flag.Parse()
+
 	curDir, err := os.Getwd()
 	if err != nil {
 		panic(err)
@@ -21,7 +26,7 @@ func main() {
 	logger.Println("OpAMP Server starting...")
 
 	uisrv.Start(curDir)
-	opampSrv := opampsrv.NewServer(&data.AllAgents)
+	opampSrv := opampsrv.NewServer(&data.AllAgents, enablePayloadVerification)
 	opampSrv.Start()
 
 	logger.Println("OpAMP Server running...")

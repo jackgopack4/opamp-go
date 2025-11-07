@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/open-telemetry/opamp-go/internal/examples/payloadverification"
 	"github.com/open-telemetry/opamp-go/internal/examples/server/certman"
 	"github.com/open-telemetry/opamp-go/protobufs"
 	"github.com/open-telemetry/opamp-go/server/types"
@@ -56,6 +57,10 @@ type Agent struct {
 
 	// Channels to notify when this Agent's status is updated next time.
 	statusUpdateWatchers []chan<- struct{}
+
+	// Payload verification fields
+	hasTrustChain bool
+	signer        *payloadverification.Signer
 }
 
 func NewAgent(
@@ -429,7 +434,112 @@ func (agent *Agent) calcConnectionSettings(response *protobufs.ServerToAgent) {
 }
 
 func (agent *Agent) SendToAgent(msg *protobufs.ServerToAgent) {
+	// Sign the message if payload verification is enabled for this agent
+	agent.mux.RLock()
+	signer := agent.signer
+	hasTrustChain := agent.hasTrustChain
+	agent.mux.RUnlock()
+
+	if signer != nil && hasTrustChain {
+		// Create a copy of the message for signing (without custom_message)
+		msgCopy := proto.Clone(msg).(*protobufs.ServerToAgent)
+		msgCopy.CustomMessage = nil
+
+		// Marshal the message
+		msgBytes, err := proto.Marshal(msgCopy)
+		if err != nil {
+			logger.Printf("Failed to marshal message for signing: %v", err)
+			return
+		}
+
+		// Sign the message
+		signature, err := signer.Sign(msgBytes)
+		if err != nil {
+			logger.Printf("Failed to sign message: %v", err)
+			return
+		}
+
+		// Attach the signature to the message
+		sigMsg, err := payloadverification.NewDetachedSignatureMessage(signature)
+		if err != nil {
+			logger.Printf("Failed to create signature message: %v", err)
+			return
+		}
+
+		msg.CustomMessage = sigMsg
+	}
+
 	agent.conn.Send(context.Background(), msg)
+}
+
+// HasTrustChain returns whether the agent has received the trust chain
+func (agent *Agent) HasTrustChain() bool {
+	agent.mux.RLock()
+	defer agent.mux.RUnlock()
+	return agent.hasTrustChain
+}
+
+// SetTrustChain sets whether the agent has received the trust chain
+func (agent *Agent) SetTrustChain(hasTrustChain bool) {
+	agent.mux.Lock()
+	defer agent.mux.Unlock()
+	agent.hasTrustChain = hasTrustChain
+}
+
+// SetSigner sets the signer for this agent
+func (agent *Agent) SetSigner(signer *payloadverification.Signer) {
+	agent.mux.Lock()
+	defer agent.mux.Unlock()
+	agent.signer = signer
+}
+
+// SignMessageIfNeeded signs a message if payload verification is enabled for this agent.
+// This is used for messages returned from onMessage() callback that bypass SendToAgent().
+// Returns an error if signing fails, nil otherwise.
+func (agent *Agent) SignMessageIfNeeded(msg *protobufs.ServerToAgent) error {
+	agent.mux.RLock()
+	signer := agent.signer
+	hasTrustChain := agent.hasTrustChain
+	agent.mux.RUnlock()
+
+	// Only sign if we have a signer and trust chain is established
+	if signer == nil || !hasTrustChain {
+		return nil
+	}
+
+	// Don't sign trust chain messages (they're sent before trust is established)
+	if msg.CustomMessage != nil {
+		// Check if this is a trust chain message
+		if msg.CustomMessage.Capability == payloadverification.CapabilityPayloadVerification &&
+			msg.CustomMessage.Type == payloadverification.MessageTypeTrustChainResponse {
+			return nil // Don't sign trust chain messages
+		}
+	}
+
+	// Create a copy of the message for signing (without custom_message)
+	msgCopy := proto.Clone(msg).(*protobufs.ServerToAgent)
+	msgCopy.CustomMessage = nil
+
+	// Marshal the message
+	msgBytes, err := proto.Marshal(msgCopy)
+	if err != nil {
+		return fmt.Errorf("failed to marshal message for signing: %w", err)
+	}
+
+	// Sign the message
+	signature, err := signer.Sign(msgBytes)
+	if err != nil {
+		return fmt.Errorf("failed to sign message: %w", err)
+	}
+
+	// Attach the signature to the message
+	sigMsg, err := payloadverification.NewDetachedSignatureMessage(signature)
+	if err != nil {
+		return fmt.Errorf("failed to create signature message: %w", err)
+	}
+
+	msg.CustomMessage = sigMsg
+	return nil
 }
 
 func (agent *Agent) OfferConnectionSettings(offers *protobufs.ConnectionSettingsOffers) {
